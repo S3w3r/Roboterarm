@@ -1,5 +1,0 @@
-# Python-Dependencies für Arctos 6-DOF Roboterarm
-python-can>=4.3.1       # CAN-Bus Kommunikation (SocketCAN)
-paho-mqtt>=1.6.1        # MQTT-Client für Home Assistant
-pydantic>=2.5.0         # Datenvalidierung & Typen
-pyyaml>=6.0             # YAML-Konfiguration
