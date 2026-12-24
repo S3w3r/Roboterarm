@@ -20,7 +20,6 @@
 #   - Letztes Byte: CRC
 
 import logging
-import struct
 from typing import Optional
 
 from src.can_bus import CanBus
@@ -32,6 +31,11 @@ CMD_ENABLE          = 0xF3
 CMD_MOVE_ABSOLUTE   = 0xF5
 CMD_EMERGENCY_STOP  = 0xF7
 CMD_READ_ENCODER    = 0x30
+
+# ── Grenzwerte für 0xF5 (laut MKS-Handbuch) ──────────────────────
+MAX_POSITION = 8_388_607  # int24, symmetrisch
+MAX_SPEED    = 3000       # RPM
+MAX_ACCEL    = 255
 
 
 def _crc(can_id: int, data: bytes) -> int:
@@ -215,24 +219,23 @@ def move_absolute(
     bus: CanBus,
     can_id: int,
     position: int,
-    speed: int = 2000,
-    accel: int = 100,
+    speed: int = 1000,
+    accel: int = 20,
     timeout: float = 2.0,
 ) -> bool:
-    """Setzt die Absolutposition einer Achse (0xF5).
+    """Fährt eine Achse auf eine Absolutposition (0xF5).
 
     Frame (exakt 8 Bytes):
-      Byte0: 0xF5
-      Byte1: 0x03 (speed high, fest)
-      Byte2: 0xE8 (speed low, fest = 1000 RPM)
-      Byte3: 0x14 (accel, fest = 20)
-      Byte4-6: position als 3 Bytes (steps24, Big-Endian)
-      Byte7: CRC (wird von _build_frame automatisch berechnet)
+      Byte0:   0xF5
+      Byte1-2: speed (uint16, Big-Endian)
+      Byte3:   accel (uint8)
+      Byte4-6: position (int24, Zweierkomplement, Big-Endian)
+      Byte7:   CRC (wird von _build_frame automatisch berechnet)
 
-    Die Richtung wird durch das Vorzeichen von `position` bestimmt:
-      position >= 0 → CCW (Vorwärts)
-      position < 0  → CW (Rückwärts)
-    Der absolute Wert von `position` wird für den Befehl verwendet.
+    `position` ist eine Koordinate, keine Strecke: Der Motor dreht von seiner
+    aktuellen Position dorthin. Das Vorzeichen gibt die Seite des Nullpunkts
+    an. Ob positive Werte CW oder CCW liegen, beschreibt das Handbuch
+    widersprüchlich; das muss am Motor geprüft werden.
 
     Antwort-Status (resp[1]):
       0x00 = run fail  → return False
@@ -242,32 +245,47 @@ def move_absolute(
     Args:
         bus: CanBus-Instanz.
         can_id: CAN-ID.
-        position: Zielposition in Encoder-Schritten.
-                  Vorzeichen bestimmt Richtung.
-        speed: Ignoriert (Referenz nutzt feste Werte 0x03, 0xE8).
-        accel: Ignoriert (Referenz nutzt festen Wert 0x14).
+        position: Zielposition in Encoder-Schritten (0x4000 = 1 Umdrehung),
+                  -8388607 … 8388607.
+        speed: Drehzahl in RPM, 1 … 3000. 0 ist nicht erlaubt, weil der
+               Motor 0xF5 mit Drehzahl 0 als Stopp-Befehl versteht.
+        accel: Beschleunigungsstufe, 0 … 255. Größer = schneller,
+               aber 0 = ganz ohne Rampe.
         timeout: Wartezeit auf Antwort in Sekunden.
 
     Returns:
-        True bei Erfolg, False bei Fehler.
+        True bei Erfolg, False bei Fehler. Bei Werten außerhalb der
+        Grenzen wird nichts gesendet.
     """
-    # Byte1-3: feste Werte aus Referenz
-    byte1 = 0x03
-    byte2 = 0xE8
-    byte3 = 0x14
+    for name, value, low, high in (
+        ("position", position, -MAX_POSITION, MAX_POSITION),
+        ("speed", speed, 1, MAX_SPEED),
+        ("accel", accel, 0, MAX_ACCEL),
+    ):
+        if not low <= value <= high:
+            logger.error(
+                "Absolutposition ID=0x%02X nicht gesendet: %s=%s außerhalb %d … %d",
+                can_id,
+                name,
+                value,
+                low,
+                high,
+            )
+            return False
 
-    # Byte4-6: steps24
-    abs_pos = min(abs(position), 8_388_607)
-    pos_bytes = struct.pack(">I", abs_pos)[1:]  # nur untere 3 Bytes
-
-    params = bytes([byte1, byte2, byte3]) + pos_bytes
+    params = (
+        speed.to_bytes(2, "big")
+        + bytes([accel])
+        + position.to_bytes(3, "big", signed=True)
+    )
     frame = _build_frame(can_id, CMD_MOVE_ABSOLUTE, params)
 
     logger.info(
-        "Absolutposition ID=0x%02X: pos=%d, dir=%s",
+        "Absolutposition ID=0x%02X: pos=%d, speed=%d, accel=%d",
         can_id,
-        abs_pos,
-        "CW" if position < 0 else "CCW",
+        position,
+        speed,
+        accel,
     )
 
     if not bus.send_message(can_id, frame):
