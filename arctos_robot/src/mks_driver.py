@@ -7,7 +7,7 @@
 #   0xF3 – Enable  (data[1]=0x01) / Disable (data[1]=0x00)
 #   0xF5 – Absolute Position (8 Bytes, siehe move_absolute)
 #   0xF7 – Emergency Stop
-#   0x30 – Encoder-Position lesen
+#   0x31 – Encoder-Position lesen (fortlaufend, int48)
 #
 # CAN-Frame Format (generell):
 #   Byte0:     Befehlscode
@@ -31,7 +31,7 @@ logger = logging.getLogger(__name__)
 CMD_ENABLE          = 0xF3
 CMD_MOVE_ABSOLUTE   = 0xF5
 CMD_EMERGENCY_STOP  = 0xF7
-CMD_READ_ENCODER    = 0x30
+CMD_READ_ENCODER    = 0x31
 
 
 def _crc(can_id: int, data: bytes) -> int:
@@ -329,12 +329,18 @@ def emergency_stop(bus: CanBus, can_id: int, timeout: float = 1.0) -> bool:
 
 
 def read_encoder(bus: CanBus, can_id: int, timeout: float = 1.0) -> Optional[int]:
-    """Liest die aktuelle Encoder-Position einer Achse (0x30).
+    """Liest die fortlaufende Encoder-Position einer Achse (0x31).
 
-    Frame: [0x30, 0, 0, 0, 0, 0, 0, CRC]
+    Frame:   [0x31, 0, 0, 0, 0, 0, 0, CRC]
+    Antwort: [0x31, Position als int48 (6 Bytes, Big-Endian), CRC]
 
-    Antwort: [0x30, 0, 0, 0, 0, 0, 0, CRC]
-    Position = int32 aus data[1:5]
+    Eine Umdrehung ändert den Wert um 0x4000 (16384), je nach Drehrichtung
+    nach oben oder unten. Welche Richtung positiv zählt, beschreibt das
+    Handbuch (V1.0.3) widersprüchlich; das ist am Motor zu prüfen.
+    0xF5 (move_absolute) verwendet dieselbe Skala als Zielposition.
+
+    Nicht 0x30 verwenden: Dieser Befehl liefert Umdrehungszähler (int32)
+    und Winkel (uint16, 0–0x3FFF) getrennt, also keinen fortlaufenden Wert.
 
     Returns:
         Position als int (Encoder-Schritte), oder None bei Fehler.
@@ -345,13 +351,12 @@ def read_encoder(bus: CanBus, can_id: int, timeout: float = 1.0) -> Optional[int
     if not bus.send_message(can_id, frame):
         return None
 
-    # Antwort: 8 Bytes, Position in Byte1-4
+    # Antwort: 8 Bytes, Position in Byte1-6
     resp = _expect_response(bus, CMD_READ_ENCODER, can_id, min_len=8, timeout=timeout)
     if resp is None:
         return None
 
-    # Byte1-6: Position als 48-Bit Big-Endian
-    position = int.from_bytes(resp[1:7], 'big', signed=True)
+    position = int.from_bytes(resp[1:7], "big", signed=True)
 
     logger.debug("Encoder ID=0x%02X: %d Schritte", can_id, position)
     return position
